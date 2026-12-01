@@ -496,8 +496,8 @@ fn explain_warn(path: &Path, id: HopId) -> Verdict {
         ),
         HopId::Wan if path.get(id).and_then(|h| h.fault) == Some(Fault::PmtuBlackhole) => (
             "Large packets are disappearing",
-            format!("{summary}. Small requests work, but uploads, big pages and VPN traffic stall once a packet is full-size, and nothing tells this machine to send smaller ones."),
-            Some("Lower this machine's MTU (1400 is a safe test) to confirm. If that fixes it, have the router or VPN clamp TCP MSS, or stop it dropping ICMP \"fragmentation needed\".".to_string()),
+            format!("{summary}. Nothing tells this machine to send smaller packets, which can explain uploads, large pages or VPN traffic stalling while small requests work."),
+            Some("Lower this machine's MTU below the size that vanished to confirm. If that fixes it, have the router or VPN clamp TCP MSS, or stop it dropping ICMP \"fragmentation needed\".".to_string()),
         ),
         // Filtered egress is a property of the network you're on, not a
         // quality problem with your connection. Without this arm the headline

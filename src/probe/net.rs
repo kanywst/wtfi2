@@ -205,6 +205,8 @@ pub struct DfBurst {
     pub quality: Quality,
     /// The packet was refused as too big, by a router or by this machine.
     pub too_big: Option<TooBig>,
+    /// `ping` failed to send for another reason, so some "sent" echoes never left.
+    pub send_failed: bool,
 }
 
 /// A "too big" answer to a Don't Fragment echo.
@@ -226,9 +228,11 @@ pub async fn ping_df_burst(
 ) -> DfBurst {
     let (bin, args) = df_ping_command(cfg!(target_os = "linux"), addr, size, count, interval, wait);
     let (quality, text) = run_ping(bin, &args, count, interval, wait).await;
+    let too_big = parse_too_big(&text);
     DfBurst {
         quality,
-        too_big: parse_too_big(&text),
+        too_big,
+        send_failed: too_big.is_none() && send_failed(&text),
     }
 }
 
@@ -314,6 +318,14 @@ fn parse_too_big(text: &str) -> Option<TooBig> {
         return Some(TooBig { local, mtu });
     }
     None
+}
+
+/// `ping: sendto: ...` (macOS), `ping: sendmsg: ...` or `local error` (iputils).
+fn send_failed(text: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.to_ascii_lowercase();
+        l.contains("sendto:") || l.contains("sendmsg:") || l.contains("local error")
+    })
 }
 
 /// The `ping` invocation for one burst: binary and arguments, target last.
@@ -548,6 +560,13 @@ mod tests {
         );
         assert_eq!(parse_too_big("ping: sendto: Message too long"), here(None));
         assert_eq!(parse_too_big(LOSSY), None);
+    }
+
+    #[test]
+    fn a_failed_send_is_told_apart_from_a_lost_echo() {
+        assert!(send_failed("ping: sendto: No buffer space available"));
+        assert!(send_failed("ping: sendmsg: Network is unreachable"));
+        assert!(!send_failed(LOSSY));
     }
 
     /// A realistic macOS `ping -c 5` transcript with two packets dropped.
