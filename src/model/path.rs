@@ -95,6 +95,9 @@ pub enum Fault {
     /// The HTTPS certificate is not yet valid by this machine's clock: the
     /// clock is behind, so every TLS connection fails.
     ClockBehind,
+    /// Full-size packets vanish on the way out without a "fragmentation
+    /// needed" reply, while smaller ones get through.
+    PmtuBlackhole,
     /// The system resolver returned no answer.
     ResolverDead,
     /// The system resolver answers, but not truthfully — it synthesises
@@ -125,6 +128,7 @@ impl Fault {
             Fault::TargetBlocked => "target_blocked",
             Fault::HandshakeOnly => "handshake_only",
             Fault::ClockBehind => "clock_behind",
+            Fault::PmtuBlackhole => "pmtu_blackhole",
             Fault::ResolverDead => "resolver_dead",
             Fault::ResolverHijacked => "resolver_hijacked",
             Fault::PortalIntercept => "portal_intercept",
@@ -472,6 +476,7 @@ mod tests {
             Fault::TargetBlocked,
             Fault::HandshakeOnly,
             Fault::ClockBehind,
+            Fault::PmtuBlackhole,
             Fault::ResolverDead,
             Fault::ResolverHijacked,
             Fault::PortalIntercept,

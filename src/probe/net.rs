@@ -5,7 +5,7 @@
 //! (which also exercise the real forwarding path better than ICMP for WAN).
 
 use crate::model::{Hop, Metric, Status};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::process::Command;
@@ -196,35 +196,118 @@ pub async fn ping_burst(
     wait: Duration,
 ) -> Quality {
     let (bin, args) = ping_command(cfg!(target_os = "linux"), addr, zone, count, interval, wait);
-    let mut cmd = Command::new(bin);
-    cmd.args(&args).kill_on_drop(true);
+    run_ping(bin, &args, count, interval, wait).await.0
+}
 
-    // Ceiling for the whole child: what the deadline flag already does
-    // everywhere but macOS `ping6`, and the only thing bounding that one. Padded so it can't pre-empt `ping`'s own tally.
-    let budget = wait + interval * count + Duration::from_secs(1);
-    let out = match timeout(budget, cmd.output()).await {
+/// What a burst of Don't Fragment echoes found.
+#[derive(Debug, Default)]
+pub struct DfBurst {
+    pub quality: Quality,
+    /// Something answered "fragmentation needed" (or this machine refused the size).
+    pub too_big: bool,
+    /// The MTU quoted in that answer, when it quoted one.
+    pub mtu: Option<u32>,
+}
+
+/// A burst of IPv4 Don't Fragment echoes, `size` bytes on the wire including the 28-byte headers.
+pub async fn ping_df_burst(
+    addr: Ipv4Addr,
+    size: u32,
+    count: u32,
+    interval: Duration,
+    wait: Duration,
+) -> DfBurst {
+    let (bin, args) = df_ping_command(cfg!(target_os = "linux"), addr, size, count, interval, wait);
+    let (quality, text) = run_ping(bin, &args, count, interval, wait).await;
+    let (too_big, mtu) = parse_too_big(&text);
+    DfBurst {
+        quality,
+        too_big,
+        mtu,
+    }
+}
+
+/// Ceiling for one `ping` child, padded so it can't pre-empt `ping`'s own tally (macOS `ping6` has no deadline flag).
+pub fn ping_ceiling(count: u32, interval: Duration, wait: Duration) -> Duration {
+    wait + interval * count + Duration::from_secs(1)
+}
+
+/// Run one `ping`; returns its replies and everything it printed on stdout and stderr.
+async fn run_ping(
+    bin: &str,
+    args: &[String],
+    count: u32,
+    interval: Duration,
+    wait: Duration,
+) -> (Quality, String) {
+    let mut cmd = Command::new(bin);
+    cmd.args(args).kill_on_drop(true);
+
+    let out = match timeout(ping_ceiling(count, interval, wait), cmd.output()).await {
         Ok(Ok(o)) => o,
-        _ => return Quality::default(),
+        _ => return (Quality::default(), String::new()),
     };
 
     let text = String::from_utf8_lossy(&out.stdout);
+    let all = format!("{text}\n{}", String::from_utf8_lossy(&out.stderr));
     let rtts_ms = parse_ping_times(&text);
     // Prefer ping's own tally: `-t` can cut a burst short, so the number we
     // asked for isn't necessarily the number that went out.
     let sent = match parse_ping_sent(&text) {
         Some(n) => n,
         // No tally and no replies: the tool never got going.
-        None if rtts_ms.is_empty() => return Quality::default(),
+        None if rtts_ms.is_empty() => return (Quality::default(), all),
         None => count,
     };
     // Clamp rather than raise `sent`: duplicate replies (`(DUP!)`) are already
     // filtered out, but any other surplus must not be able to manufacture a
     // clean bill of health by making `received >= sent`.
     let keep = (sent as usize).min(rtts_ms.len());
-    Quality {
+    let q = Quality {
         sent,
         rtts_ms: rtts_ms[..keep].to_vec(),
+    };
+    (q, all)
+}
+
+/// [`ping_command`] plus DF (`-D` on macOS, `-M do` in iputils) and a payload filling `size` bytes.
+fn df_ping_command(
+    linux: bool,
+    addr: Ipv4Addr,
+    size: u32,
+    count: u32,
+    interval: Duration,
+    wait: Duration,
+) -> (&'static str, Vec<String>) {
+    let (bin, mut args) = ping_command(linux, IpAddr::V4(addr), None, count, interval, wait);
+    let target = args.pop().expect("ping_command ends with the target");
+    if linux {
+        args.extend(["-M".into(), "do".into()]);
+    } else {
+        args.push("-D".into());
     }
+    args.extend(["-s".into(), size.saturating_sub(28).to_string(), target]);
+    (bin, args)
+}
+
+/// Whether ping reported "frag needed" / "message too long", and the MTU it quoted (0 means none).
+fn parse_too_big(text: &str) -> (bool, Option<u32>) {
+    for line in text.lines() {
+        let line = line.to_ascii_lowercase();
+        if !line.contains("frag needed") && !line.contains("message too long") {
+            continue;
+        }
+        let mtu = line.split_once("mtu").and_then(|(_, rest)| {
+            let digits: String = rest
+                .trim_start_matches([' ', '='])
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.parse::<u32>().ok().filter(|m| *m > 0)
+        });
+        return (true, mtu);
+    }
+    (false, None)
 }
 
 /// The `ping` invocation for one burst: binary and arguments, target last.
@@ -402,6 +485,60 @@ mod tests {
             Duration::from_secs(1),
         );
         assert!(!args.contains(&"-i".to_string()));
+    }
+
+    #[test]
+    fn df_pings_fill_the_packet_in_each_dialect() {
+        let addr = "1.1.1.1".parse().unwrap();
+        let (_, mac) = df_ping_command(
+            false,
+            addr,
+            1500,
+            3,
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+        );
+        assert_eq!(
+            mac,
+            [
+                "-c", "3", "-t", "2", "-i", "0.200", "-D", "-s", "1472", "1.1.1.1"
+            ]
+        );
+        let (_, linux) = df_ping_command(
+            true,
+            addr,
+            1500,
+            3,
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+        );
+        assert_eq!(
+            linux,
+            [
+                "-c", "3", "-w", "2", "-i", "0.200", "-M", "do", "-s", "1472", "1.1.1.1"
+            ]
+        );
+    }
+
+    #[test]
+    fn too_big_is_read_from_every_dialect() {
+        assert_eq!(
+            parse_too_big("556 bytes from 192.168.1.1: frag needed and DF set (MTU 1492)"),
+            (true, Some(1492))
+        );
+        assert_eq!(
+            parse_too_big("From 192.168.1.1 icmp_seq=1 Frag needed and DF set (mtu = 1492)"),
+            (true, Some(1492))
+        );
+        assert_eq!(
+            parse_too_big("ping: local error: message too long, mtu=1420"),
+            (true, Some(1420))
+        );
+        assert_eq!(
+            parse_too_big("From 10.0.0.1 icmp_seq=1 Frag needed and DF set (mtu = 0)"),
+            (true, None)
+        );
+        assert_eq!(parse_too_big(LOSSY), (false, None));
     }
 
     /// A realistic macOS `ping -c 5` transcript with two packets dropped.
