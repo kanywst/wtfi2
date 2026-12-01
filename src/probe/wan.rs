@@ -13,7 +13,9 @@
 //! provider vanish while the internet is fine; reporting that as "your ISP is
 //! down", confidently, is a lie the reader has no way to catch.
 
-use super::net::{DfBurst, Probe, Quality, apply_quality, is_cgnat, ping_df_burst, tcp_connect};
+use super::net::{
+    DfBurst, Probe, Quality, TooBig, apply_quality, is_cgnat, ping_df_burst, tcp_connect,
+};
 use crate::model::{Fault, Hop, HopId, Layer, Metric, Status};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -135,9 +137,9 @@ struct Egress {
 enum PathMtu {
     /// Full-size packets came back.
     Clear(u32),
-    /// A smaller link on the way said so: path MTU discovery works.
-    Signalled { local: u32, path: Option<u32> },
-    /// Full-size packets vanish without an error while smaller ones get through.
+    /// Refused as too big, by a router (discovery works) or by this machine.
+    Signalled { size: u32, too_big: TooBig },
+    /// Full-size packets to two operators vanish without an error while smaller ones get through.
     Blackhole(u32),
 }
 
@@ -230,7 +232,14 @@ pub async fn probe(mtu: Option<u32>) -> Hop {
             // any *individual* operator is being filtered, and whether those
             // handshakes actually mean anything.
             let (label, addr, first) = v4.best().expect("any_up means a target answered");
-            let (q, path_mtu) = tokio::join!(sample_quality(addr, first), path_mtu(addr, mtu));
+            // A second operator, so one operator's ICMP filter can't pass for the path.
+            let second = v4
+                .up()
+                .map(|(l, _)| l)
+                .find(|l| *l != label)
+                .and_then(addr_of);
+            let (q, path_mtu) =
+                tokio::join!(sample_quality(addr, first), path_mtu(addr, second, mtu));
             let avg = q.avg_ms().unwrap_or_default();
             hop.latency_ms = Some(avg);
             let quality = apply_quality(&mut hop, &q, JITTER_WARN_MS);
@@ -245,7 +254,7 @@ pub async fn probe(mtu: Option<u32>) -> Hop {
                 hop.metrics.push(mtu_metric(found));
                 if let Some(e) = hop.evidence.as_mut() {
                     e.push_str(&format!(
-                        ", plus {MTU_SAMPLES} Don't Fragment echoes at {} and at {CONTROL_SIZE} bytes",
+                        ", plus Don't Fragment echoes at {} bytes to two operators and at {CONTROL_SIZE} bytes",
                         mtu_size(found)
                     ));
                 }
@@ -268,7 +277,10 @@ pub async fn probe(mtu: Option<u32>) -> Hop {
                 hop.summary = Some(
                     "Every handshake completes but no real request does — something is answering connections on the path without carrying them".into(),
                 );
-            } else if let Some(m) = blackhole {
+            } else if let Some(m) =
+                blackhole.filter(|_| quality == Status::Ok && blocked.is_empty())
+            {
+                // Measured TCP loss or a filtered operator keeps the prose; the MTU stays a metric.
                 hop.fault = Some(Fault::PmtuBlackhole);
                 hop.summary = Some(format!(
                     "{m}-byte packets to {label} vanish without an error while {CONTROL_SIZE}-byte ones get through — a path MTU blackhole"
@@ -597,55 +609,58 @@ async fn reach(targets: &[Target]) -> Family {
     Family { reached }
 }
 
-/// Full-size and control DF echoes to `addr`, side by side. IPv4 only: macOS `ping6` has no DF switch.
-async fn path_mtu(addr: IpAddr, mtu: Option<u32>) -> Option<PathMtu> {
-    let (IpAddr::V4(v4), Some(mtu)) = (addr, mtu) else {
+/// Full-size DF echoes to two operators and control ones to the first, side by side. IPv4 only: macOS `ping6` has no DF switch.
+async fn path_mtu(addr: IpAddr, second: Option<IpAddr>, mtu: Option<u32>) -> Option<PathMtu> {
+    let (IpAddr::V4(v4), Some(IpAddr::V4(v4b)), Some(mtu)) = (addr, second, mtu) else {
         return None;
     };
     // A local MTU this small is already reported by the gateway hop.
     if mtu <= CONTROL_SIZE {
         return None;
     }
-    let (full, control) = tokio::join!(
+    let (full, other, control) = tokio::join!(
         ping_df_burst(v4, mtu, MTU_SAMPLES, MTU_SPACING, MTU_WAIT),
+        ping_df_burst(v4b, mtu, MTU_SAMPLES, MTU_SPACING, MTU_WAIT),
         ping_df_burst(v4, CONTROL_SIZE, MTU_SAMPLES, MTU_SPACING, MTU_WAIT),
     );
-    classify_mtu(mtu, &full, &control)
+    classify_mtu(mtu, [&full, &other], &control)
 }
 
-/// Silence is only a blackhole when the control got through; otherwise ICMP may just be filtered.
-fn classify_mtu(mtu: u32, full: &DfBurst, control: &DfBurst) -> Option<PathMtu> {
-    if full.too_big {
-        return Some(PathMtu::Signalled {
-            local: mtu,
-            path: full.mtu,
-        });
+/// A blackhole needs every full-size echo to both operators lost and every control echo back.
+fn classify_mtu(mtu: u32, full: [&DfBurst; 2], control: &DfBurst) -> Option<PathMtu> {
+    if let Some(too_big) = full.iter().find_map(|b| b.too_big) {
+        return Some(PathMtu::Signalled { size: mtu, too_big });
     }
-    if full.quality.received() > 0 {
+    if full.iter().any(|b| b.quality.received() > 0) {
         return Some(PathMtu::Clear(mtu));
     }
-    let lost_all = full.quality.sent > 0;
-    let control_ok = control.quality.received() * 2 > control.quality.sent;
-    (lost_all && control_ok).then_some(PathMtu::Blackhole(mtu))
+    let lost_all = full.iter().all(|b| b.quality.sent > 0);
+    let control_clean =
+        control.quality.sent > 0 && control.quality.received() == control.quality.sent;
+    (lost_all && control_clean).then_some(PathMtu::Blackhole(mtu))
 }
 
 fn mtu_size(found: &PathMtu) -> u32 {
     match found {
         PathMtu::Clear(m) | PathMtu::Blackhole(m) => *m,
-        PathMtu::Signalled { local, .. } => *local,
+        PathMtu::Signalled { size, .. } => *size,
     }
 }
 
 fn mtu_metric(found: &PathMtu) -> Metric {
     match found {
         PathMtu::Clear(m) => Metric::new("Path MTU", format!("{m} (full-size packets pass)")),
-        PathMtu::Signalled { path: Some(p), .. } => {
-            Metric::new("Path MTU", format!("{p} (a smaller link said so)"))
+        PathMtu::Signalled { size, too_big } => {
+            let mtu = too_big
+                .mtu
+                .map_or(format!("under {size}"), |m| m.to_string());
+            let who = if too_big.local {
+                "this machine refused the size"
+            } else {
+                "a smaller link said so"
+            };
+            Metric::new("Path MTU", format!("{mtu} ({who})"))
         }
-        PathMtu::Signalled { local, path: None } => Metric::new(
-            "Path MTU",
-            format!("under {local} (a smaller link said so)"),
-        ),
         PathMtu::Blackhole(m) => {
             Metric::new("Path MTU", format!("{m}-byte packets vanish")).with_status(Status::Warn)
         }
@@ -983,39 +998,53 @@ mod tests {
     }
 
     #[test]
-    fn full_size_loss_beside_a_working_control_is_a_blackhole() {
+    fn full_size_loss_to_both_operators_beside_a_clean_control_is_a_blackhole() {
+        let lost = burst(3, 0);
         assert_eq!(
-            classify_mtu(1500, &burst(3, 0), &burst(3, 3)),
+            classify_mtu(1500, [&lost, &lost], &burst(3, 3)),
             Some(PathMtu::Blackhole(1500))
         );
+        // One operator carrying full-size packets clears the path.
         assert_eq!(
-            classify_mtu(1500, &burst(3, 1), &burst(3, 3)),
+            classify_mtu(1500, [&lost, &burst(3, 3)], &burst(3, 3)),
             Some(PathMtu::Clear(1500))
         );
     }
 
-    /// ICMP filtered outright, or `ping` that never ran, says nothing about size.
+    /// ICMP filtered, ordinary loss on the control, or `ping` that never ran says nothing about size.
     #[test]
-    fn silence_without_a_working_control_is_not_a_blackhole() {
-        assert_eq!(classify_mtu(1500, &burst(3, 0), &burst(3, 1)), None);
-        assert_eq!(classify_mtu(1500, &burst(3, 0), &burst(3, 0)), None);
-        assert_eq!(classify_mtu(1500, &DfBurst::default(), &burst(3, 3)), None);
+    fn silence_without_a_clean_control_is_not_a_blackhole() {
+        let lost = burst(3, 0);
+        assert_eq!(classify_mtu(1500, [&lost, &lost], &burst(3, 2)), None);
+        assert_eq!(classify_mtu(1500, [&lost, &lost], &burst(3, 0)), None);
+        assert_eq!(
+            classify_mtu(1500, [&lost, &DfBurst::default()], &burst(3, 3)),
+            None
+        );
+        assert_eq!(
+            classify_mtu(1500, [&lost, &lost], &DfBurst::default()),
+            None
+        );
     }
 
     #[test]
-    fn a_signalled_smaller_link_is_not_a_blackhole() {
-        let mut full = burst(3, 0);
-        full.too_big = true;
-        full.mtu = Some(1492);
-        let found = classify_mtu(1500, &full, &burst(3, 3)).unwrap();
+    fn a_too_big_answer_is_not_a_blackhole_and_says_who_sent_it() {
+        let refused = |local| DfBurst {
+            too_big: Some(TooBig {
+                local,
+                mtu: Some(1492),
+            }),
+            ..burst(3, 0)
+        };
+        let router = classify_mtu(1500, [&refused(false), &burst(3, 0)], &burst(3, 3)).unwrap();
+        let m = mtu_metric(&router);
+        assert_eq!(m.status, None);
+        assert_eq!(m.value, "1492 (a smaller link said so)");
+        let here = classify_mtu(1500, [&refused(true), &burst(3, 0)], &burst(3, 3)).unwrap();
         assert_eq!(
-            found,
-            PathMtu::Signalled {
-                local: 1500,
-                path: Some(1492)
-            }
+            mtu_metric(&here).value,
+            "1492 (this machine refused the size)"
         );
-        assert_eq!(mtu_metric(&found).status, None);
         assert_eq!(
             mtu_metric(&PathMtu::Blackhole(1500)).status,
             Some(Status::Warn)

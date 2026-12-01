@@ -203,9 +203,16 @@ pub async fn ping_burst(
 #[derive(Debug, Default)]
 pub struct DfBurst {
     pub quality: Quality,
-    /// Something answered "fragmentation needed" (or this machine refused the size).
-    pub too_big: bool,
-    /// The MTU quoted in that answer, when it quoted one.
+    /// The packet was refused as too big, by a router or by this machine.
+    pub too_big: Option<TooBig>,
+}
+
+/// A "too big" answer to a Don't Fragment echo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TooBig {
+    /// This machine refused to send it, rather than a router on the way.
+    pub local: bool,
+    /// The MTU quoted, when one was.
     pub mtu: Option<u32>,
 }
 
@@ -219,11 +226,9 @@ pub async fn ping_df_burst(
 ) -> DfBurst {
     let (bin, args) = df_ping_command(cfg!(target_os = "linux"), addr, size, count, interval, wait);
     let (quality, text) = run_ping(bin, &args, count, interval, wait).await;
-    let (too_big, mtu) = parse_too_big(&text);
     DfBurst {
         quality,
-        too_big,
-        mtu,
+        too_big: parse_too_big(&text),
     }
 }
 
@@ -290,11 +295,12 @@ fn df_ping_command(
     (bin, args)
 }
 
-/// Whether ping reported "frag needed" / "message too long", and the MTU it quoted (0 means none).
-fn parse_too_big(text: &str) -> (bool, Option<u32>) {
+/// A router's "frag needed" or this machine's "message too long", with the MTU quoted (0 means none).
+fn parse_too_big(text: &str) -> Option<TooBig> {
     for line in text.lines() {
         let line = line.to_ascii_lowercase();
-        if !line.contains("frag needed") && !line.contains("message too long") {
+        let local = line.contains("message too long");
+        if !local && !line.contains("frag needed") {
             continue;
         }
         let mtu = line.split_once("mtu").and_then(|(_, rest)| {
@@ -305,9 +311,9 @@ fn parse_too_big(text: &str) -> (bool, Option<u32>) {
                 .collect();
             digits.parse::<u32>().ok().filter(|m| *m > 0)
         });
-        return (true, mtu);
+        return Some(TooBig { local, mtu });
     }
-    (false, None)
+    None
 }
 
 /// The `ping` invocation for one burst: binary and arguments, target last.
@@ -522,23 +528,26 @@ mod tests {
 
     #[test]
     fn too_big_is_read_from_every_dialect() {
+        let router = |mtu| Some(TooBig { local: false, mtu });
+        let here = |mtu| Some(TooBig { local: true, mtu });
         assert_eq!(
             parse_too_big("556 bytes from 192.168.1.1: frag needed and DF set (MTU 1492)"),
-            (true, Some(1492))
+            router(Some(1492))
         );
         assert_eq!(
             parse_too_big("From 192.168.1.1 icmp_seq=1 Frag needed and DF set (mtu = 1492)"),
-            (true, Some(1492))
-        );
-        assert_eq!(
-            parse_too_big("ping: local error: message too long, mtu=1420"),
-            (true, Some(1420))
+            router(Some(1492))
         );
         assert_eq!(
             parse_too_big("From 10.0.0.1 icmp_seq=1 Frag needed and DF set (mtu = 0)"),
-            (true, None)
+            router(None)
         );
-        assert_eq!(parse_too_big(LOSSY), (false, None));
+        assert_eq!(
+            parse_too_big("ping: local error: message too long, mtu=1420"),
+            here(Some(1420))
+        );
+        assert_eq!(parse_too_big("ping: sendto: Message too long"), here(None));
+        assert_eq!(parse_too_big(LOSSY), None);
     }
 
     /// A realistic macOS `ping -c 5` transcript with two packets dropped.
