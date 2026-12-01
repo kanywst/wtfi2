@@ -494,6 +494,11 @@ fn explain_warn(path: &Path, id: HopId) -> Verdict {
             "Every connection completes, but no real request does. A device on the path is replying to handshakes without carrying the traffic — an interception appliance, a misbehaving proxy, or a portal you haven't signed in to.".to_string(),
             Some("If this is a hotel or public network, open a browser and look for a sign-in page. Otherwise check for a proxy or filtering appliance between you and the internet.".to_string()),
         ),
+        HopId::Wan if path.get(id).and_then(|h| h.fault) == Some(Fault::PmtuBlackhole) => (
+            "Large packets are disappearing",
+            format!("{summary}. Nothing tells this machine to send smaller packets, which can explain uploads, large pages or VPN traffic stalling while small requests work."),
+            Some("Lower this machine's MTU below the size that vanished to confirm. If that fixes it, have the router or VPN clamp TCP MSS, or stop it dropping ICMP \"fragmentation needed\".".to_string()),
+        ),
         // Filtered egress is a property of the network you're on, not a
         // quality problem with your connection. Without this arm the headline
         // feature of the multi-operator probe never reached the verdict: it
@@ -966,6 +971,24 @@ mod tests {
         );
         assert!(!v.headline.contains("dropping packets"), "{}", v.headline);
         assert!(v.fix.as_deref().unwrap().contains("sign-in page"));
+    }
+
+    #[test]
+    fn a_pmtu_blackhole_gets_its_own_verdict() {
+        let mut wan = hop(HopId::Wan, Layer::Internet, Status::Warn);
+        wan.fault = Some(Fault::PmtuBlackhole);
+        wan.summary = Some("1500-byte packets to Cloudflare vanish without an error while 1200-byte ones get through — a path MTU blackhole".into());
+        let p = Path {
+            hops: vec![
+                hop(HopId::Gateway, Layer::Network, Status::Ok),
+                wan,
+                hop(HopId::Dns, Layer::Application, Status::Ok),
+            ],
+        };
+        let v = diagnose(&p);
+        assert!(v.headline.contains("Large packets"), "{}", v.headline);
+        assert!(v.cause.contains("1500-byte"), "{}", v.cause);
+        assert!(v.fix.as_deref().unwrap().contains("MTU"));
     }
 
     #[test]

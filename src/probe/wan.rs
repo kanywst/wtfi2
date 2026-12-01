@@ -13,7 +13,9 @@
 //! provider vanish while the internet is fine; reporting that as "your ISP is
 //! down", confidently, is a lie the reader has no way to catch.
 
-use super::net::{Probe, Quality, apply_quality, is_cgnat, tcp_connect};
+use super::net::{
+    DfBurst, Probe, Quality, TooBig, apply_quality, is_cgnat, ping_df_burst, tcp_connect,
+};
 use crate::model::{Fault, Hop, HopId, Layer, Metric, Status};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
@@ -86,6 +88,15 @@ const _: () = assert!(
 /// spike of `S` into roughly `2S/(n-1)`, i.e. `S/2` at five samples.
 const JITTER_WARN_MS: f64 = 120.0;
 
+/// Full-size Don't Fragment echoes per sweep, with as many small ones as the control.
+const MTU_SAMPLES: u32 = 3;
+const MTU_SPACING: Duration = Duration::from_millis(200);
+const MTU_WAIT: Duration = Duration::from_secs(2);
+/// Largest probe: jumbo frames never cross the internet, and TCP negotiates them down anyway.
+const MAX_PROBE: u32 = 1500;
+/// Control size: IPv6's minimum MTU, which any working path carries.
+const CONTROL_SIZE: u32 = 1200;
+
 /// Cloudflare's trace endpoint, reached by IP so no name has to resolve —
 /// which keeps this check working during exactly the DNS failures it needs to
 /// see past. It answers in `key=value` lines, one of which is the address the
@@ -121,6 +132,17 @@ struct Egress {
     verified: bool,
     /// How far behind this machine's clock is, when a certificate was refused as not yet valid.
     clock_lag: Option<u64>,
+}
+
+/// Whether packets as big as this machine sends make it across the internet.
+#[derive(Debug, PartialEq)]
+enum PathMtu {
+    /// Full-size packets came back.
+    Clear(u32),
+    /// Refused as too big, by a router (discovery works) or by this machine.
+    Signalled { size: u32, too_big: TooBig },
+    /// Full-size packets to two operators vanish without an error while smaller ones get through.
+    Blackhole(u32),
 }
 
 /// One family's results: which targets answered, and how fast.
@@ -161,7 +183,8 @@ fn addr_of(label: &str) -> Option<IpAddr> {
         .map(|t| t.addr)
 }
 
-pub async fn probe() -> Hop {
+/// `mtu` is the route's interface MTU; without it the path MTU check is skipped.
+pub async fn probe(mtu: Option<u32>) -> Hop {
     let mut hop = Hop::new(HopId::Wan, Layer::Internet, "Internet");
 
     let (v4, v6, egress) = tokio::join!(reach(&V4), reach(&V6), verify_egress());
@@ -211,21 +234,44 @@ pub async fn probe() -> Hop {
             // any *individual* operator is being filtered, and whether those
             // handshakes actually mean anything.
             let (label, addr, first) = v4.best().expect("any_up means a target answered");
-            let q = sample_quality(addr, first).await;
+            // A second operator, so one operator's ICMP filter can't pass for the path.
+            let second = v4
+                .up()
+                .filter(|(l, _)| *l != label)
+                .min_by(|a, b| {
+                    a.1.ms()
+                        .unwrap_or(f64::MAX)
+                        .total_cmp(&b.1.ms().unwrap_or(f64::MAX))
+                })
+                .and_then(|(l, _)| addr_of(l));
+            let (q, path_mtu) =
+                tokio::join!(sample_quality(addr, first), path_mtu(addr, second, mtu));
             let avg = q.avg_ms().unwrap_or_default();
             hop.latency_ms = Some(avg);
             let quality = apply_quality(&mut hop, &q, JITTER_WARN_MS);
             let blocked = blocked_targets(&v4, &v6);
             let handshake_only = handshake_only(&v4, &v6, &egress);
             let clock_behind = egress.clock_lag.is_some();
-            hop.status =
-                quality
-                    .max(block_status(&blocked))
-                    .max(if handshake_only || clock_behind {
-                        Status::Warn
-                    } else {
-                        Status::Ok
-                    });
+            let blackhole = match path_mtu {
+                Some(PathMtu::Blackhole(m)) => Some(m),
+                _ => None,
+            };
+            if let Some(found) = &path_mtu {
+                hop.metrics.push(mtu_metric(found));
+                if let Some(e) = hop.evidence.as_mut() {
+                    e.push_str(&format!(
+                        ", plus Don't Fragment echoes to two operators at {} and {CONTROL_SIZE} bytes",
+                        mtu_size(found)
+                    ));
+                }
+            }
+            hop.status = quality.max(block_status(&blocked)).max(
+                if handshake_only || clock_behind || blackhole.is_some() {
+                    Status::Warn
+                } else {
+                    Status::Ok
+                },
+            );
             // Whichever finding is the more serious owns the code; a path that
             // answers handshakes but carries nothing is worse news than one
             // operator being filtered.
@@ -237,6 +283,14 @@ pub async fn probe() -> Hop {
                 hop.summary = Some(
                     "Every handshake completes but no real request does — something is answering connections on the path without carrying them".into(),
                 );
+            } else if let Some(m) =
+                blackhole.filter(|_| quality == Status::Ok && blocked.is_empty())
+            {
+                // Measured TCP loss or a filtered operator keeps the prose; the MTU stays a metric.
+                hop.fault = Some(Fault::PmtuBlackhole);
+                hop.summary = Some(format!(
+                    "{m}-byte packets to {label} vanish without an error while {CONTROL_SIZE}-byte ones get through — a path MTU blackhole"
+                ));
             } else {
                 // The code follows the branch `summarise` took, reported by
                 // `summarise` itself. When a quality complaint owns the prose
@@ -561,6 +615,72 @@ async fn reach(targets: &[Target]) -> Family {
     Family { reached }
 }
 
+/// Full-size DF echoes to two operators and control ones to the first, side by side. IPv4 only: macOS `ping6` has no DF switch.
+async fn path_mtu(addr: IpAddr, second: Option<IpAddr>, mtu: Option<u32>) -> Option<PathMtu> {
+    let (IpAddr::V4(v4), Some(IpAddr::V4(v4b)), Some(mtu)) = (addr, second, mtu) else {
+        return None;
+    };
+    let mtu = mtu.min(MAX_PROBE);
+    // A local MTU this small is already reported by the gateway hop.
+    if mtu <= CONTROL_SIZE {
+        return None;
+    }
+    let burst = |addr, size| ping_df_burst(addr, size, MTU_SAMPLES, MTU_SPACING, MTU_WAIT);
+    let (full, other, control, other_control) = tokio::join!(
+        burst(v4, mtu),
+        burst(v4b, mtu),
+        burst(v4, CONTROL_SIZE),
+        burst(v4b, CONTROL_SIZE),
+    );
+    classify_mtu(mtu, [&full, &other], [&control, &other_control])
+}
+
+/// A blackhole needs, at both operators, every full-size echo sent and lost and every control echo back.
+fn classify_mtu(mtu: u32, full: [&DfBurst; 2], control: [&DfBurst; 2]) -> Option<PathMtu> {
+    if let Some(too_big) = full.iter().find_map(|b| b.too_big) {
+        return Some(PathMtu::Signalled { size: mtu, too_big });
+    }
+    if full.iter().any(|b| b.quality.received() > 0) {
+        return Some(PathMtu::Clear(mtu));
+    }
+    // A send that failed here never reached the path.
+    if full.iter().any(|b| b.send_failed) {
+        return None;
+    }
+    let lost_all = full.iter().all(|b| b.quality.sent > 0);
+    let control_clean = control
+        .iter()
+        .all(|c| c.quality.sent > 0 && c.quality.received() == c.quality.sent);
+    (lost_all && control_clean).then_some(PathMtu::Blackhole(mtu))
+}
+
+fn mtu_size(found: &PathMtu) -> u32 {
+    match found {
+        PathMtu::Clear(m) | PathMtu::Blackhole(m) => *m,
+        PathMtu::Signalled { size, .. } => *size,
+    }
+}
+
+fn mtu_metric(found: &PathMtu) -> Metric {
+    match found {
+        PathMtu::Clear(m) => Metric::new("Path MTU", format!("{m} (full-size packets pass)")),
+        PathMtu::Signalled { size, too_big } => {
+            let mtu = too_big
+                .mtu
+                .map_or(format!("under {size}"), |m| m.to_string());
+            let who = if too_big.local {
+                "this machine refused the size"
+            } else {
+                "a smaller link said so"
+            };
+            Metric::new("Path MTU", format!("{mtu} ({who})"))
+        }
+        PathMtu::Blackhole(m) => {
+            Metric::new("Path MTU", format!("{m}-byte packets vanish")).with_status(Status::Warn)
+        }
+    }
+}
+
 /// Follow the successful reachability handshake with more of the same, spaced
 /// out, so loss and jitter are measured over a slice of time rather than one
 /// instant. Reuses the first handshake as sample one — it already happened,
@@ -835,7 +955,12 @@ mod tests {
     #[test]
     fn the_whole_probe_fits_the_engine_deadline_in_the_worst_case() {
         // The join is bounded by its slowest arm; sampling follows it.
-        let worst = TRACE_BUDGET.max(SAMPLE_WAIT) + SAMPLE_BUDGET;
+        let worst = TRACE_BUDGET.max(SAMPLE_WAIT)
+            + SAMPLE_BUDGET.max(super::super::net::ping_ceiling(
+                MTU_SAMPLES,
+                MTU_SPACING,
+                MTU_WAIT,
+            ));
         assert!(
             worst < crate::engine::PROBE_DEADLINE,
             "worst case {worst:?} must fit in {:?}",
@@ -874,6 +999,88 @@ mod tests {
             "must not read as a completed request: {unverified}"
         );
         assert!(evidence(5, &egress(true)).contains("completed"));
+    }
+
+    fn burst(sent: u32, received: usize) -> DfBurst {
+        DfBurst {
+            quality: Quality {
+                sent,
+                rtts_ms: vec![10.0; received],
+            },
+            ..DfBurst::default()
+        }
+    }
+
+    #[test]
+    fn full_size_loss_to_both_operators_beside_a_clean_control_is_a_blackhole() {
+        let (lost, ok) = (burst(3, 0), burst(3, 3));
+        assert_eq!(
+            classify_mtu(1500, [&lost, &lost], [&ok, &ok]),
+            Some(PathMtu::Blackhole(1500))
+        );
+        // One operator carrying full-size packets clears the path.
+        assert_eq!(
+            classify_mtu(1500, [&lost, &ok], [&ok, &ok]),
+            Some(PathMtu::Clear(1500))
+        );
+    }
+
+    /// ICMP filtered, ordinary loss on a control, or `ping` that never ran says nothing about size.
+    #[test]
+    fn silence_without_clean_controls_is_not_a_blackhole() {
+        let (lost, ok) = (burst(3, 0), burst(3, 3));
+        assert_eq!(
+            classify_mtu(1500, [&lost, &lost], [&ok, &burst(3, 2)]),
+            None
+        );
+        // The second operator drops echoes at every size: it confirms nothing.
+        assert_eq!(classify_mtu(1500, [&lost, &lost], [&ok, &lost]), None);
+        assert_eq!(
+            classify_mtu(1500, [&lost, &DfBurst::default()], [&ok, &ok]),
+            None
+        );
+        assert_eq!(
+            classify_mtu(1500, [&lost, &lost], [&ok, &DfBurst::default()]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_send_that_failed_locally_is_not_a_blackhole() {
+        let ok = burst(3, 3);
+        let failed = DfBurst {
+            send_failed: true,
+            ..burst(3, 0)
+        };
+        assert_eq!(
+            classify_mtu(1500, [&failed, &burst(3, 0)], [&ok, &ok]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_too_big_answer_is_not_a_blackhole_and_says_who_sent_it() {
+        let ok = burst(3, 3);
+        let refused = |local| DfBurst {
+            too_big: Some(TooBig {
+                local,
+                mtu: Some(1492),
+            }),
+            ..burst(3, 0)
+        };
+        let router = classify_mtu(1500, [&refused(false), &burst(3, 0)], [&ok, &ok]).unwrap();
+        let m = mtu_metric(&router);
+        assert_eq!(m.status, None);
+        assert_eq!(m.value, "1492 (a smaller link said so)");
+        let here = classify_mtu(1500, [&refused(true), &burst(3, 0)], [&ok, &ok]).unwrap();
+        assert_eq!(
+            mtu_metric(&here).value,
+            "1492 (this machine refused the size)"
+        );
+        assert_eq!(
+            mtu_metric(&PathMtu::Blackhole(1500)).status,
+            Some(Status::Warn)
+        );
     }
 
     #[test]

@@ -290,8 +290,10 @@ pub fn spawn() -> mpsc::UnboundedReceiver<Hop> {
         // WAN, and — only if it finds trouble — the TTL sweep that says where
         // in the uplink the trouble is.
         let tx_wan = tx.clone();
+        // Policy routing sends traffic out another interface whose MTU the route lookup didn't read.
+        let wan_mtu = route.mtu.filter(|_| route.egress_interface.is_none());
         tokio::spawn(async move {
-            let hop = tokio::time::timeout(PROBE_DEADLINE, probe::wan::probe())
+            let hop = tokio::time::timeout(PROBE_DEADLINE, probe::wan::probe(wan_mtu))
                 .await
                 .unwrap_or_else(|_| {
                     unmeasured(
