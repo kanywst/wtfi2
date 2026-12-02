@@ -43,6 +43,7 @@ hosting = "github"
 # Whether to install an updater program
 install-updater = false
 
-# GitHub no longer serves macos-14, dist's default for this target.
+# dist's default (macos-14) is gone, and macos-15 arm64 jobs sat unassigned
+# for the v0.11.0 release. CI already builds on macos-latest.
 [dist.github-custom-runners]
-aarch64-apple-darwin = "macos-15"
+aarch64-apple-darwin = "macos-latest"
