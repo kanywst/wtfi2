@@ -21,7 +21,8 @@ publish-jobs = ["homebrew"]
 # regeneration puts HOMEBREW_TAP_TOKEN back, at which point releases fail
 # looking for a secret that was renamed away.
 # We hand-patch release.yml (idempotent formula commit, and a fix for dist's
-# `steps.cargo-cyclonedx.output.paths` typo), so opt out of dist's "CI is up to
+# `steps.cargo-cyclonedx.output.paths` typo, and a retry of the host job's
+# artifact download), so opt out of dist's "CI is up to
 # date" check for that file. The two supply-chain options below are therefore
 # also hand-applied to release.yml — they are recorded here so a regeneration
 # brings them back rather than silently dropping them.
