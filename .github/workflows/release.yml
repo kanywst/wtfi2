@@ -288,7 +288,22 @@ jobs:
           name: artifacts-dist-manifest
           path: dist-manifest.json
       # Create a GitHub Release while uploading all files to it
+      # The manifest uploaded just above is sometimes not visible yet ("No
+      # artifacts found for ID"), which failed every attempt of v0.11.1, so
+      # retry once after a pause. (Manual patch over dist's generated output;
+      # re-apply if this workflow is regenerated.)
       - name: "Download GitHub Artifacts"
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: artifacts-*
+          path: artifacts
+          merge-multiple: true
+      - if: steps.download.outcome == 'failure'
+        run: sleep 30
+      - name: "Download GitHub Artifacts (retry)"
+        if: steps.download.outcome == 'failure'
         uses: actions/download-artifact@v8
         with:
           pattern: artifacts-*
