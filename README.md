@@ -38,7 +38,7 @@ crates.io (Rust 1.88 or later):
 cargo install wtfi2
 ```
 
-Nix, without installing (for NixOS, see the [manual](docs/manual.md#nixos)):
+Nix, without installing (for NixOS, see the [manual](https://github.com/kanywst/wtfi2/blob/main/docs/manual.md#nixos)):
 
 ```bash
 nix run github:kanywst/wtfi2 -- -w
@@ -59,7 +59,7 @@ wtfi --bundle 2h  # the last 2 hours of recordings as Markdown, for an AI agent
 wtfi --mcp        # serve the recordings to an agent over MCP (stdio)
 ```
 
-Nothing is recorded unless you pass `--record`. `--bundle` and `--mcp` mask SSIDs, MAC addresses, public IPv4 addresses, this machine's IPv6 addresses and portal query strings by default. They do not mask domain names and hostnames in the OS log lines they include. The [manual](docs/manual.md#recording) covers recording, the files it writes, starting at login and the MCP tools.
+Nothing is recorded unless you pass `--record`. `--bundle` and `--mcp` mask SSIDs, MAC addresses, public IPv4 addresses (except the ones wtfi probes, such as `8.8.8.8`), this machine's IPv6 addresses and portal query strings by default. They do not mask domain names and hostnames in the OS log lines they include. The [manual](https://github.com/kanywst/wtfi2/blob/main/docs/manual.md#recording) covers recording, the files it writes, starting at login and the MCP tools.
 
 ## Exit codes
 
@@ -79,7 +79,7 @@ Scripts can depend on these codes and on the shape of `--json`. Code 4 means tha
 - On systems other than macOS and Linux it prints one line and exits with code 3.
 - Prebuilt Linux binaries are for x86_64 and aarch64 with glibc.
 
-[How it works](docs/manual.md#how-it-works) describes each probe.
+[How it works](https://github.com/kanywst/wtfi2/blob/main/docs/manual.md#how-it-works) describes each probe.
 
 ## Verifying a release
 
