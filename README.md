@@ -41,7 +41,7 @@ cargo install wtfi2
 Nix, without installing (for NixOS, see the [manual](docs/manual.md#nixos)):
 
 ```bash
-nix run github:kanywst/wtfi2
+nix run github:kanywst/wtfi2 -- -w
 ```
 
 The command is `wtfi` in every case.
@@ -59,7 +59,7 @@ wtfi --bundle 2h  # the last 2 hours of recordings as Markdown, for an AI agent
 wtfi --mcp        # serve the recordings to an agent over MCP (stdio)
 ```
 
-Nothing is recorded unless you pass `--record`. `--bundle` and `--mcp` mask SSIDs, MAC addresses, public IP addresses and portal query strings by default. They do not mask domain names and hostnames in the OS log lines they include. The [manual](docs/manual.md#recording) covers recording, the files it writes, starting at login and the MCP tools.
+Nothing is recorded unless you pass `--record`. `--bundle` and `--mcp` mask SSIDs, MAC addresses, public IPv4 addresses, this machine's IPv6 addresses and portal query strings by default. They do not mask domain names and hostnames in the OS log lines they include. The [manual](docs/manual.md#recording) covers recording, the files it writes, starting at login and the MCP tools.
 
 ## Exit codes
 
