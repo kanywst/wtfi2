@@ -1,3 +1,5 @@
+<img src="https://raw.githubusercontent.com/kanywst/wtfi2/main/assets/logo.svg" alt="wtfi2 logo: an unimpressed black bat holding up the two ends of a snapped red cable" width="160">
+
 # wtfi2
 
 [![CI](https://github.com/kanywst/wtfi2/actions/workflows/ci.yml/badge.svg)](https://github.com/kanywst/wtfi2/actions/workflows/ci.yml)
