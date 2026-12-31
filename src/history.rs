@@ -244,7 +244,8 @@ fn append_line<T: Serialize>(file: &std::path::Path, record: &T, max: u64) -> io
 
 /// Keep the newer half. Written via rename so a crash can't truncate it.
 fn trim(file: &std::path::Path) -> io::Result<()> {
-    let text = fs::read_to_string(file)?;
+    let bytes = fs::read(file)?;
+    let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
     let keep = &lines[lines.len().div_ceil(2)..];
     let tmp = file.with_extension("jsonl.tmp");
@@ -261,12 +262,12 @@ pub fn load(file: &std::path::Path, n: usize) -> io::Result<Vec<Record>> {
 }
 
 fn read_lines<T: serde::de::DeserializeOwned>(file: &std::path::Path) -> io::Result<Vec<T>> {
-    let text = match fs::read_to_string(file) {
-        Ok(t) => t,
+    let bytes = match fs::read(file) {
+        Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    Ok(text
+    Ok(String::from_utf8_lossy(&bytes)
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect())
@@ -416,6 +417,38 @@ mod tests {
         append(&f, &record(3, "fail")).unwrap();
         let got: Vec<u64> = load(&f, 10).unwrap().iter().map(|r| r.ts).collect();
         assert_eq!(got, [1, 3]);
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_costs_only_itself() {
+        let f = tempfile("utf8");
+        append(&f, &record(1, "ok")).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&f)
+            .unwrap()
+            .write_all(b"\xff\xfe\n")
+            .unwrap();
+        append(&f, &record(3, "fail")).unwrap();
+        let got: Vec<u64> = load(&f, 10).unwrap().iter().map(|r| r.ts).collect();
+        assert_eq!(got, [1, 3]);
+    }
+
+    #[test]
+    fn an_oversized_file_with_bad_bytes_is_still_trimmed_and_appended() {
+        let f = tempfile("utf8-trim");
+        append(&f, &record(0, "ok")).unwrap();
+        let line = fs::read_to_string(&f).unwrap();
+        let n = (MAX_BYTES as usize / line.len()) + 2;
+        let mut data = b"\xff\xfe\n".to_vec();
+        data.extend(line.repeat(n).into_bytes());
+        fs::write(&f, data).unwrap();
+        append(&f, &record(99, "fail")).unwrap();
+        append(&f, &record(100, "ok")).unwrap();
+        let got = load(&f, usize::MAX).unwrap();
+        assert!(got.len() < n, "trim should have dropped the older half");
+        assert_eq!(got.last().unwrap().ts, 100);
+        assert!(fs::metadata(&f).unwrap().len() <= MAX_BYTES);
     }
 
     #[test]
