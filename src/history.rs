@@ -184,10 +184,9 @@ fn last_line<T: serde::de::DeserializeOwned>(file: &std::path::Path) -> Option<T
         .ok()?;
     let mut tail = Vec::new();
     f.read_to_end(&mut tail).ok()?;
-    String::from_utf8_lossy(&tail)
-        .lines()
-        .rev()
-        .find_map(|l| serde_json::from_str(l).ok())
+    utf8_lines(&tail)
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .last()
 }
 
 fn modified_secs(file: &std::path::Path) -> Option<u64> {
@@ -245,8 +244,7 @@ fn append_line<T: Serialize>(file: &std::path::Path, record: &T, max: u64) -> io
 /// Keep the newer half. Written via rename so a crash can't truncate it.
 fn trim(file: &std::path::Path) -> io::Result<()> {
     let bytes = fs::read(file)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = utf8_lines(&bytes).collect();
     let keep = &lines[lines.len().div_ceil(2)..];
     let tmp = file.with_extension("jsonl.tmp");
     fs::write(&tmp, keep.join("\n") + "\n")?;
@@ -267,10 +265,18 @@ fn read_lines<T: serde::de::DeserializeOwned>(file: &std::path::Path) -> io::Res
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    Ok(String::from_utf8_lossy(&bytes)
-        .lines()
+    Ok(utf8_lines(&bytes)
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect())
+}
+
+/// Lines that are not UTF-8 are dropped, not repaired: a repaired line can
+/// still parse, and would pass for what was recorded.
+fn utf8_lines(bytes: &[u8]) -> impl Iterator<Item = &str> {
+    bytes
+        .split(|&b| b == b'\n')
+        .filter_map(|l| std::str::from_utf8(l).ok())
+        .filter(|l| !l.is_empty())
 }
 
 pub fn render(records: &[Record]) -> String {
@@ -432,6 +438,23 @@ mod tests {
         append(&f, &record(3, "fail")).unwrap();
         let got: Vec<u64> = load(&f, 10).unwrap().iter().map(|r| r.ts).collect();
         assert_eq!(got, [1, 3]);
+    }
+
+    #[test]
+    fn a_bad_byte_inside_a_record_drops_the_record_instead_of_repairing_it() {
+        let f = tempfile("utf8-inside");
+        append(&f, &record(1, "ok")).unwrap();
+        let mut bad = fs::read(&f).unwrap();
+        let at = bad.windows(4).position(|w| w == b"\"ok\"").unwrap() + 1;
+        bad[at] = 0xff;
+        fs::write(&f, &bad).unwrap();
+        assert!(load(&f, 10).unwrap().is_empty());
+        assert!(last_line::<Record>(&f).is_none());
+
+        bad.extend(bad.clone());
+        fs::write(&f, &bad).unwrap();
+        trim(&f).unwrap();
+        assert!(!fs::read_to_string(&f).unwrap().contains('\u{fffd}'));
     }
 
     #[test]
