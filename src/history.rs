@@ -184,10 +184,9 @@ fn last_line<T: serde::de::DeserializeOwned>(file: &std::path::Path) -> Option<T
         .ok()?;
     let mut tail = Vec::new();
     f.read_to_end(&mut tail).ok()?;
-    String::from_utf8_lossy(&tail)
-        .lines()
-        .rev()
-        .find_map(|l| serde_json::from_str(l).ok())
+    utf8_lines(&tail)
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .last()
 }
 
 fn modified_secs(file: &std::path::Path) -> Option<u64> {
@@ -244,8 +243,8 @@ fn append_line<T: Serialize>(file: &std::path::Path, record: &T, max: u64) -> io
 
 /// Keep the newer half. Written via rename so a crash can't truncate it.
 fn trim(file: &std::path::Path) -> io::Result<()> {
-    let text = fs::read_to_string(file)?;
-    let lines: Vec<&str> = text.lines().collect();
+    let bytes = fs::read(file)?;
+    let lines: Vec<&str> = utf8_lines(&bytes).collect();
     let keep = &lines[lines.len().div_ceil(2)..];
     let tmp = file.with_extension("jsonl.tmp");
     fs::write(&tmp, keep.join("\n") + "\n")?;
@@ -261,15 +260,23 @@ pub fn load(file: &std::path::Path, n: usize) -> io::Result<Vec<Record>> {
 }
 
 fn read_lines<T: serde::de::DeserializeOwned>(file: &std::path::Path) -> io::Result<Vec<T>> {
-    let text = match fs::read_to_string(file) {
-        Ok(t) => t,
+    let bytes = match fs::read(file) {
+        Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    Ok(text
-        .lines()
+    Ok(utf8_lines(&bytes)
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect())
+}
+
+/// Lines that are not UTF-8 are dropped, not repaired: a repaired line can
+/// still parse, and would pass for what was recorded.
+fn utf8_lines(bytes: &[u8]) -> impl Iterator<Item = &str> {
+    bytes
+        .split(|&b| b == b'\n')
+        .filter_map(|l| std::str::from_utf8(l).ok())
+        .filter(|l| !l.is_empty())
 }
 
 pub fn render(records: &[Record]) -> String {
@@ -416,6 +423,55 @@ mod tests {
         append(&f, &record(3, "fail")).unwrap();
         let got: Vec<u64> = load(&f, 10).unwrap().iter().map(|r| r.ts).collect();
         assert_eq!(got, [1, 3]);
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_costs_only_itself() {
+        let f = tempfile("utf8");
+        append(&f, &record(1, "ok")).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&f)
+            .unwrap()
+            .write_all(b"\xff\xfe\n")
+            .unwrap();
+        append(&f, &record(3, "fail")).unwrap();
+        let got: Vec<u64> = load(&f, 10).unwrap().iter().map(|r| r.ts).collect();
+        assert_eq!(got, [1, 3]);
+    }
+
+    #[test]
+    fn a_bad_byte_inside_a_record_drops_the_record_instead_of_repairing_it() {
+        let f = tempfile("utf8-inside");
+        append(&f, &record(1, "ok")).unwrap();
+        let mut bad = fs::read(&f).unwrap();
+        let at = bad.windows(4).position(|w| w == b"\"ok\"").unwrap() + 1;
+        bad[at] = 0xff;
+        fs::write(&f, &bad).unwrap();
+        assert!(load(&f, 10).unwrap().is_empty());
+        assert!(last_line::<Record>(&f).is_none());
+
+        bad.extend(bad.clone());
+        fs::write(&f, &bad).unwrap();
+        trim(&f).unwrap();
+        assert!(!fs::read_to_string(&f).unwrap().contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn an_oversized_file_with_bad_bytes_is_still_trimmed_and_appended() {
+        let f = tempfile("utf8-trim");
+        append(&f, &record(0, "ok")).unwrap();
+        let line = fs::read_to_string(&f).unwrap();
+        let n = (MAX_BYTES as usize / line.len()) + 2;
+        let mut data = b"\xff\xfe\n".to_vec();
+        data.extend(line.repeat(n).into_bytes());
+        fs::write(&f, data).unwrap();
+        append(&f, &record(99, "fail")).unwrap();
+        append(&f, &record(100, "ok")).unwrap();
+        let got = load(&f, usize::MAX).unwrap();
+        assert!(got.len() < n, "trim should have dropped the older half");
+        assert_eq!(got.last().unwrap().ts, 100);
+        assert!(fs::metadata(&f).unwrap().len() <= MAX_BYTES);
     }
 
     #[test]
