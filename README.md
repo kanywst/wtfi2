@@ -1,4 +1,4 @@
-<img src="https://raw.githubusercontent.com/kanywst/wtfi2/main/assets/logo.svg" alt="wtfi2 logo: an unimpressed black bat holding up the two ends of a snapped red cable" width="160">
+<img src="https://raw.githubusercontent.com/kanywst/wtfi2/main/assets/logo.svg" alt="wtfi2 logo: an unimpressed black bat holding up the two ends of a snapped red cable" width="150" align="right">
 
 # wtfi2
 
